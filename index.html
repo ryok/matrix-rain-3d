@@ -1,0 +1,316 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Matrix Rain 3D — Real Volumetric Ghost</title>
+<style>
+  :root { --fg: #6bffb0; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; font-family: -apple-system, "Helvetica Neue", monospace; }
+  #app { position: fixed; inset: 0; }
+  #hud {
+    position: fixed; top: 12px; left: 12px; z-index: 10;
+    background: rgba(0, 20, 8, 0.55); border: 1px solid rgba(107, 255, 176, 0.35);
+    border-radius: 10px; padding: 12px 14px; color: var(--fg);
+    font-size: 12px; line-height: 1.7; backdrop-filter: blur(6px); max-width: 240px;
+  }
+  #hud h1 { font-size: 13px; margin: 0 0 8px; letter-spacing: 0.05em; }
+  #hud label { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  #hud select, #hud input[type=range] { accent-color: var(--fg); }
+  #hud button {
+    width: 100%; margin-top: 8px; padding: 7px; cursor: pointer;
+    background: rgba(107, 255, 176, 0.12); color: var(--fg);
+    border: 1px solid rgba(107, 255, 176, 0.5); border-radius: 7px; font-size: 12px;
+  }
+  #hud button:hover { background: rgba(107, 255, 176, 0.25); }
+  #hint { position: fixed; bottom: 12px; left: 12px; z-index: 10; color: rgba(107,255,176,0.5); font-size: 11px; }
+  #audioFile { display: none; }
+</style>
+</head>
+<body>
+<div id="app"></div>
+<div id="hud">
+  <h1>MATRIX RAIN 3D</h1>
+  <label>Ghost
+    <select id="ghost">
+      <option value="1">Heart</option>
+      <option value="2">Torus</option>
+      <option value="3">Sphere</option>
+      <option value="0">Off</option>
+    </select>
+  </label>
+  <label>Speed <input id="speed" type="range" min="0.2" max="3" step="0.1" value="1" /></label>
+  <label>Density <input id="glow" type="range" min="0.3" max="2" step="0.1" value="1" /></label>
+  <label>Auto-rotate <input id="autorot" type="checkbox" checked /></label>
+  <button id="mic">🎤 Mic reactive</button>
+  <button id="filebtn">🎵 Play audio file</button>
+  <input id="audioFile" type="file" accept="audio/*" />
+</div>
+<div id="hint">drag: orbit / scroll: zoom</div>
+
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+    "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+  }
+}
+</script>
+
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+// ---------- Config ----------
+const GRID = 46;          // columns per axis (GRID x GRID columns)
+const TRAIL = 26;         // glyphs per column trail
+const SPACING = 1.15;     // distance between columns
+const CELL_H = 1.15;      // vertical gap between glyphs in a trail
+const ATLAS_N = 8;        // atlas is ATLAS_N x ATLAS_N cells
+
+const HALF = (GRID - 1) * SPACING * 0.5;
+const TOP_Y = TRAIL * CELL_H * 0.5 + HALF;         // spawn ceiling
+const CYCLE = (TRAIL * CELL_H) + (GRID * SPACING); // wrap distance
+
+// ---------- Glyph atlas ----------
+function buildGlyphAtlas() {
+  // Half-width katakana + digits + a few latin, homage to the original film font.
+  const glyphs = [];
+  for (let c = 0xFF66; c <= 0xFF9D; c++) glyphs.push(String.fromCharCode(c)); // ｦｧｨ… half-width kana
+  for (const ch of '0123456789ﾂｦｱｳｴｵﾘｽ:.=*+<>¦｜╌') glyphs.push(ch);
+  const N = ATLAS_N, cell = 64, size = N * cell;
+  const cv = document.createElement('canvas');
+  cv.width = cv.height = size;
+  const ctx = cv.getContext('2d');
+  ctx.clearRect(0, 0, size, size);
+  ctx.fillStyle = '#fff';
+  ctx.font = `${cell * 0.82}px "Hiragino Kaku Gothic ProN", "MS Gothic", monospace`;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  const count = Math.min(glyphs.length, N * N);
+  for (let i = 0; i < count; i++) {
+    const gx = i % N, gy = Math.floor(i / N);
+    ctx.fillText(glyphs[i], gx * cell + cell / 2, gy * cell + cell / 2);
+  }
+  const tex = new THREE.CanvasTexture(cv);
+  tex.minFilter = THREE.LinearFilter;
+  tex.magFilter = THREE.LinearFilter;
+  tex.flipY = false;
+  return { tex, count };
+}
+const atlas = buildGlyphAtlas();
+
+// ---------- Geometry (one point per glyph) ----------
+const cols = GRID * GRID;
+const pts = cols * TRAIL;
+const positions = new Float32Array(pts * 3);
+const aTrail = new Float32Array(pts);
+const aRand = new Float32Array(pts);
+let p = 0;
+for (let ix = 0; ix < GRID; ix++) {
+  for (let iz = 0; iz < GRID; iz++) {
+    const x = ix * SPACING - HALF;
+    const z = iz * SPACING - HALF;
+    const r = Math.random();
+    for (let t = 0; t < TRAIL; t++) {
+      positions[p * 3 + 0] = x;
+      positions[p * 3 + 1] = 0;
+      positions[p * 3 + 2] = z;
+      aTrail[p] = t;
+      aRand[p] = r;
+      p++;
+    }
+  }
+}
+const geo = new THREE.BufferGeometry();
+geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+geo.setAttribute('aTrail', new THREE.BufferAttribute(aTrail, 1));
+geo.setAttribute('aRand', new THREE.BufferAttribute(aRand, 1));
+
+// ---------- Shaders ----------
+const vert = /* glsl */`
+  uniform float uTime, uCellH, uTrail, uTopY, uCycle, uFall, uBass, uSize, uFlick;
+  uniform float uGhost, uGhostScale, uGhostThick, uDensity;
+  uniform int   uGhostShape;
+  attribute float aTrail, aRand;
+  varying float vBright, vBoost;
+  varying vec2  vGlyphOffset;
+
+  // implicit surfaces in normalized ghost space; return signed-ish distance to surface
+  float ghostField(vec3 g) {
+    if (uGhostShape == 1) {            // Taubin 3D heart (stands upright, cusp down)
+      float x = g.x, y = g.y, z = g.z; // map world.y -> up, world.z -> depth
+      float up = y, depth = z;
+      float t1 = x*x + 2.25*depth*depth + up*up - 1.0;
+      return t1*t1*t1 - x*x*up*up*up - (9.0/80.0)*depth*depth*up*up*up;
+    } else if (uGhostShape == 2) {     // torus
+      float R = 0.62, r = 0.26;
+      float q = length(g.xz) - R;
+      return q*q + g.y*g.y - r*r;
+    } else if (uGhostShape == 3) {     // sphere shell
+      return dot(g, g) - 0.7*0.7;
+    }
+    return 1e9;
+  }
+
+  void main() {
+    float speed = uFall * (0.55 + 0.9 * aRand) * (1.0 + uBass * 1.6);
+    float headY = uTopY - mod(uTime * speed + aRand * uCycle, uCycle);
+    float y = headY + aTrail * uCellH;
+    vec3 pos = vec3(position.x, y, position.z);
+
+    float tnorm = aTrail / uTrail;
+    vBright = pow(1.0 - tnorm, 1.4);
+
+    // --- real 3D ghost: evaluate implicit field on the actual 3D point ---
+    vBoost = 0.0;
+    if (uGhost > 0.5) {
+      vec3 g = pos / uGhostScale;
+      float a = uTime * 0.22;
+      mat2 rot = mat2(cos(a), -sin(a), sin(a), cos(a));
+      g.xz = rot * g.xz;
+      float f = ghostField(g);
+      vBoost = 1.0 - smoothstep(0.0, uGhostThick, abs(f));
+    }
+
+    // glyph selection (flickers over time), constant per point per time-step
+    float gi = mod(floor(uTime * uFlick + aRand * 97.0 + aTrail * 3.0
+                    + dot(position.xz, vec2(12.9, 78.2))), ${atlas.count.toFixed(1)});
+    float gx = mod(gi, ${ATLAS_N.toFixed(1)});
+    float gy = floor(gi / ${ATLAS_N.toFixed(1)});
+    vGlyphOffset = vec2(gx, gy) / ${ATLAS_N.toFixed(1)};
+
+    vec4 mv = modelViewMatrix * vec4(pos, 1.0);
+    gl_Position = projectionMatrix * mv;
+    float sz = uSize * uDensity * (1.0 + vBoost * 0.7) * (0.9 + vBright * 0.6);
+    gl_PointSize = clamp(sz * (300.0 / -mv.z), 1.0, 64.0);
+  }
+`;
+
+const frag = /* glsl */`
+  precision highp float;
+  uniform sampler2D uAtlas;
+  uniform vec3 uColor;
+  varying float vBright, vBoost;
+  varying vec2  vGlyphOffset;
+  void main() {
+    vec2 pc = vec2(gl_PointCoord.x, gl_PointCoord.y); // atlas flipY=false, y already top-down
+    vec2 uv = vGlyphOffset + pc / ${ATLAS_N.toFixed(1)};
+    float tex = texture2D(uAtlas, uv).a;
+    if (tex < 0.03) discard;
+
+    vec3 col = uColor * (0.35 + vBright);
+    float headMix = smoothstep(0.75, 1.0, vBright) * 0.9;                // brightest head -> white-green
+    col = mix(col, vec3(0.85, 1.0, 0.92), headMix);
+    col = mix(col, vec3(0.92, 1.0, 0.96), vBoost * 0.9);                 // ghost whiten
+    float alpha = tex * (0.16 + vBright * 0.9);
+    alpha = max(alpha, tex * vBoost);
+    gl_FragColor = vec4(col * (1.0 + vBoost * 1.6), alpha);
+  }
+`;
+
+const uniforms = {
+  uTime: { value: 0 }, uCellH: { value: CELL_H }, uTrail: { value: TRAIL },
+  uTopY: { value: TOP_Y }, uCycle: { value: CYCLE }, uFall: { value: 6.0 },
+  uBass: { value: 0 }, uSize: { value: 1.7 }, uFlick: { value: 7.0 },
+  uGhost: { value: 1 }, uGhostShape: { value: 1 }, uGhostScale: { value: HALF * 0.62 },
+  uGhostThick: { value: 0.10 }, uDensity: { value: 1.0 },
+  uAtlas: { value: atlas.tex }, uColor: { value: new THREE.Color(0x35ff88) },
+};
+
+const mat = new THREE.ShaderMaterial({
+  uniforms, vertexShader: vert, fragmentShader: frag,
+  transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+});
+const cloud = new THREE.Points(geo, mat);
+
+// ---------- Scene ----------
+const scene = new THREE.Scene();
+scene.fog = new THREE.FogExp2(0x000000, 0.012);
+scene.add(cloud);
+
+const camera = new THREE.PerspectiveCamera(60, innerWidth / innerHeight, 0.1, 500);
+camera.position.set(HALF * 1.3, HALF * 0.35, HALF * 2.0);
+
+const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.setClearColor(0x000000, 1);
+document.getElementById('app').appendChild(renderer.domElement);
+
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true;
+controls.autoRotate = true;
+controls.autoRotateSpeed = 0.6;
+controls.target.set(0, 0, 0);
+
+// ---------- Audio ----------
+let analyser = null, freqData = null;
+let bass = 0;
+async function startMic() {
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    const ac = new (window.AudioContext || window.webkitAudioContext)();
+    const src = ac.createMediaStreamSource(stream);
+    analyser = ac.createAnalyser(); analyser.fftSize = 256;
+    freqData = new Uint8Array(analyser.frequencyBinCount);
+    src.connect(analyser);
+  } catch (e) { alert('マイク取得に失敗: ' + e.message); }
+}
+function startFile(file) {
+  const ac = new (window.AudioContext || window.webkitAudioContext)();
+  const audio = new Audio(URL.createObjectURL(file));
+  audio.loop = true; audio.crossOrigin = 'anonymous';
+  const src = ac.createMediaElementSource(audio);
+  analyser = ac.createAnalyser(); analyser.fftSize = 256;
+  freqData = new Uint8Array(analyser.frequencyBinCount);
+  src.connect(analyser); analyser.connect(ac.destination);
+  audio.play();
+}
+function sampleAudio(t) {
+  if (analyser) {
+    analyser.getByteFrequencyData(freqData);
+    let lo = 0; for (let i = 0; i < 10; i++) lo += freqData[i];
+    const target = (lo / 10) / 255;
+    bass += (target - bass) * 0.25;             // smooth
+  } else {
+    bass = 0.15 + 0.15 * Math.sin(t * 1.6) + 0.1 * Math.sin(t * 0.7); // idle life
+  }
+  return Math.max(0, bass);
+}
+
+// ---------- UI ----------
+const $ = id => document.getElementById(id);
+$('ghost').onchange = e => {
+  const v = +e.target.value;
+  uniforms.uGhost.value = v > 0 ? 1 : 0;
+  if (v > 0) uniforms.uGhostShape.value = v;
+};
+$('speed').oninput = e => uniforms.uFall.value = 6.0 * +e.target.value;
+$('glow').oninput = e => uniforms.uDensity.value = +e.target.value;
+$('autorot').onchange = e => controls.autoRotate = e.target.checked;
+$('mic').onclick = startMic;
+$('filebtn').onclick = () => $('audioFile').click();
+$('audioFile').onchange = e => { if (e.target.files[0]) startFile(e.target.files[0]); };
+
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+// ---------- Loop ----------
+const clock = new THREE.Clock();
+function animate() {
+  requestAnimationFrame(animate);
+  const t = clock.getElapsedTime();
+  uniforms.uTime.value = t;
+  uniforms.uBass.value = sampleAudio(t);
+  controls.update();
+  renderer.render(scene, camera);
+}
+animate();
+</script>
+</body>
+</html>
